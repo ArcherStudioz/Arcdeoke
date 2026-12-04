@@ -1,25 +1,45 @@
 name: Build APK
-
 on:
   push:
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # If someone uploaded only a .zip to the repo root, unpack it
-      - name: Unpack zip if present at repo root
+      - name: Unpack zip files (including nested)
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
+          # Pass 1: unzip every zip at repo root
           for z in *.zip; do
-            echo "Unpacking $z ..."
-            unzip -q -o "$z"
+            echo "Unpacking root zip: $z"
+            unzip -q -o "$z" || true
           done
+          # Pass 2: if a nested ArcArcher.zip (or any zip) appeared, unpack those too
+          for z in *.zip ArcArcher/*.zip **/*.zip; do
+            [ -f "$z" ] || continue
+            # skip if we already unpacked root ones in a way that leaves only project
+            case "$z" in
+              ArcArcher.zip) continue ;;  # already did root
+            esac
+            echo "Unpacking nested zip: $z"
+            unzip -q -o "$z" || true
+          done
+          # Pass 3: explicit common mistake - UPLOAD pack nested ArcArcher.zip
+          if [ -f ArcArcher.zip ] && [ ! -f ArcArcher/settings.gradle.kts ]; then
+            echo "Root ArcArcher.zip still present and no project folder — extracting again to current dir"
+            unzip -q -o ArcArcher.zip || true
+          fi
+          if [ -f ArcArcher/ArcArcher.zip ]; then
+            echo "Found ArcArcher/ArcArcher.zip — extracting"
+            unzip -q -o ArcArcher/ArcArcher.zip || true
+          fi
+          echo "---- workspace after unzip ----"
+          find . -maxdepth 3 -type d | head -40
+          find . -maxdepth 4 -name "settings.gradle.kts" -o -name "settings.gradle" | head -20
 
       - name: Find the Gradle project
         id: proj
@@ -27,23 +47,29 @@ jobs:
         run: |
           set -euo pipefail
           DIR=""
-          for candidate in . ArcArcher Arcdeoke app; do
+          # Try known layouts first (same order as the green build)
+          for candidate in ArcArcher Arcdeoke . app; do
             if [ -f "$candidate/settings.gradle.kts" ] || [ -f "$candidate/settings.gradle" ]; then
               DIR="$candidate"
               break
             fi
           done
+          # Deep search if still missing
           if [ -z "$DIR" ]; then
-            FOUND=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -1 || true)
+            FOUND=$(find . -maxdepth 6 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -1 || true)
             if [ -n "$FOUND" ]; then
               DIR=$(dirname "$FOUND")
             fi
           fi
           if [ -z "$DIR" ] || [ ! -d "$DIR" ]; then
-            echo "Could not find settings.gradle(.kts)"
-            find . -maxdepth 5 \( -name "settings.gradle*" -o -name "build.gradle*" \) | head -40
+            echo "Could not find settings.gradle.kts"
+            echo "---- files ----"
+            find . -maxdepth 5 \( -name "*.gradle*" -o -name "*.zip" -o -name "gradlew*" \) | head -50
             exit 1
           fi
+          # Normalize "./foo" 
+          DIR="${DIR#./}"
+          [ -z "$DIR" ] && DIR="."
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
           echo "Using project dir: $DIR"
           ls -la "$DIR"
@@ -63,9 +89,7 @@ jobs:
           rm -rf "$SDK/cmdline-tools/latest"
           unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
           mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
-          set +o pipefail
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
-          set -o pipefail
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses >/dev/null || true
           "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" \
             "platforms;android-34" "build-tools;34.0.0" "platform-tools"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
@@ -82,14 +106,10 @@ jobs:
         shell: bash
         working-directory: ${{ steps.proj.outputs.dir }}
         env:
-          GRADLE_OPTS: -Xmx3g -Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process
+          GRADLE_OPTS: -Xmx2g -Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process
         run: |
           set -euo pipefail
-          if [ -x ./gradlew ]; then
-            ./gradlew assembleRelease --no-daemon --stacktrace --max-workers=2
-          else
-            gradle assembleRelease --no-daemon --stacktrace --max-workers=2
-          fi
+          gradle assembleRelease --no-daemon --stacktrace --max-workers=2
 
       - name: Locate APK
         id: apk
@@ -97,17 +117,16 @@ jobs:
         run: |
           set -euo pipefail
           DIR="${{ steps.proj.outputs.dir }}"
-          APK=$(find "$DIR" -path "*/outputs/apk/release/*.apk" 2>/dev/null | head -1 || true)
+          APK=$(find "$DIR" -path "*/outputs/apk/release/*.apk" | head -1 || true)
           if [ -z "$APK" ]; then
-            echo "No release APK found under $DIR"
-            find . -name "*.apk" 2>/dev/null | head -20
+            echo "No APK found"
+            find . -name "*.apk" | head -20
             exit 1
           fi
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
           echo "Found $APK"
           mkdir -p out
           cp "$APK" out/Arcdeoke-release.apk
-          ls -la out/
 
       - uses: actions/upload-artifact@v4
         with:
